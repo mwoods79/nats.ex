@@ -53,14 +53,61 @@ defmodule Gnat.Handshake do
   end
 
   defp receive_info(socket) do
-    receive do
-      {transport, ^socket, operation} when transport in [:tcp, :ssl] ->
-        {_, [{:info, server_settings}]} = Parsec.parse(Parsec.new(), operation)
-        {:ok, server_settings}
-    after
-      1000 ->
-        {:error, "timed out waiting for info"}
+    receive_info(socket, Parsec.new(), System.monotonic_time(:millisecond) + 1000)
+  end
+
+  defp receive_info(socket, parser, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {:error, "timed out waiting for info"}
+    else
+      receive do
+        {transport, ^socket, operation} when transport in [:tcp, :ssl] ->
+          case Parsec.parse(parser, operation) do
+            {_, [{:error, _} = error | _]} ->
+              error
+
+            {_, [{:info, _}, {:error, _} = error | _]} ->
+              error
+
+            {_, [{:info, server_settings} | _]} ->
+              {:ok, server_settings}
+
+            {%{partial: partial}, []} when is_binary(partial) and byte_size(partial) > 65_536 ->
+              {:error, "INFO exceeds 64 KiB"}
+
+            {%{partial: partial} = parser, []} when is_binary(partial) ->
+              if handshake_prefix?(partial) do
+                receive_info(socket, parser, deadline)
+              else
+                {:error, "expected INFO as first server command"}
+              end
+
+            _ ->
+              {:error, "expected INFO as first server command"}
+          end
+
+        {closed, ^socket} when closed in [:tcp_closed, :ssl_closed] ->
+          {:error, :closed}
+
+        {error, ^socket, reason} when error in [:tcp_error, :ssl_error] ->
+          {:error, reason}
+      after
+        remaining ->
+          {:error, "timed out waiting for info"}
+      end
     end
+  end
+
+  defp handshake_prefix?(partial) do
+    prefix =
+      partial
+      |> binary_part(0, min(byte_size(partial), 5))
+      |> String.upcase(:ascii)
+      |> String.replace("\t", " ")
+
+    String.starts_with?("INFO ", prefix) or String.starts_with?("-ERR ", prefix)
   end
 
   defp send_connect(%{tls: true}, settings, socket) do

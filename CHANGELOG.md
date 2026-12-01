@@ -3,6 +3,9 @@
 ## Unreleased
 
 * New `tls_first` connection setting, `false` by default. With `tls_first: true` the client performs the TLS handshake before reading the server's INFO, for servers configured with `handshake_first: true` (nats-server 2.10.4+). It implies `tls: true`.
+* A disconnect or socket error before INFO immediately returns `{:error, :closed}` or the socket error reason, instead of timing out after one second.
+* An INFO split across packets no longer crashes startup.
+* Startup returns the server's error message for a handshake `-ERR`. Other unexpected first commands return `"expected INFO as first server command"`, and an INFO larger than 64 KiB returns `"INFO exceeds 64 KiB"`.
 
 ## 1.19.1
 

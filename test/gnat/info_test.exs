@@ -79,6 +79,19 @@ defmodule Gnat.InfoTest do
     assert {:ok, "PONG\r\n"} = :gen_tcp.recv(socket, 0, 1_000)
   end
 
+  test "reads initial INFO across TCP writes" do
+    info = %{version: "split"}
+
+    {conn, _, _} =
+      connect_peer(info, %{}, fn socket, <<"INFO ", rest::binary>> ->
+        :ok = :gen_tcp.send(socket, "INFO ")
+        Process.sleep(50)
+        :gen_tcp.send(socket, rest)
+      end)
+
+    assert Gnat.server_info(conn) == info
+  end
+
   test "initial INFO nonce is used for nkey authentication" do
     nonce = "test-nonce"
     seed = "SUAIBDPBAUTWCWBKIO6XHQNINK5FWJW4OHLXC3HQ2KFE4PEJUA44CNHTC4"
@@ -117,6 +130,42 @@ defmodule Gnat.InfoTest do
              Map.merge(extensions, known_info)
   end
 
+  test "peer closes before INFO" do
+    assert_handshake_error(&:gen_tcp.close/1, :closed)
+  end
+
+  test "server rejects before INFO" do
+    assert_handshake_error(&:gen_tcp.send(&1, "-ERR 'denied'\r\n"), "denied")
+  end
+
+  test "server rejects immediately after INFO" do
+    assert_handshake_error(&:gen_tcp.send(&1, "INFO {}\r\n-ERR 'full'\r\n"), "full")
+  end
+
+  test "peer sends a non-NATS banner" do
+    assert_handshake_error(
+      &:gen_tcp.send(&1, "SSH-2.0-OpenSSH_9.6\r\n"),
+      "expected INFO as first server command"
+    )
+  end
+
+  defp assert_handshake_error(reply, reason) do
+    Process.flag(:trap_exit, true)
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+    owner = self()
+
+    peer =
+      Task.async(fn ->
+        {:ok, socket} = :gen_tcp.accept(listener, 1_000)
+        :ok = reply.(socket)
+        if reason != :closed, do: :ok = :gen_tcp.controlling_process(socket, owner)
+      end)
+
+    assert {:error, ^reason} = Gnat.start_link(%{host: "127.0.0.1", port: port})
+    Task.await(peer)
+  end
+
   defp extension_info do
     suffix = Base.encode16(:crypto.strong_rand_bytes(16))
     keys = Enum.map(["top", "nested", "array"], &"info_#{&1}_#{suffix}")
@@ -136,7 +185,7 @@ defmodule Gnat.InfoTest do
 
   defp info_frame(info), do: "INFO " <> Jason.encode!(info) <> "\r\n"
 
-  defp connect_peer(info, settings) do
+  defp connect_peer(info, settings, send_info \\ &:gen_tcp.send/2) do
     {:ok, listener} =
       :gen_tcp.listen(0, [:binary, active: false, packet: :line, ip: {127, 0, 0, 1}])
 
@@ -147,7 +196,7 @@ defmodule Gnat.InfoTest do
     peer =
       Task.async(fn ->
         {:ok, socket} = :gen_tcp.accept(listener, 1_000)
-        :ok = :gen_tcp.send(socket, info_frame(info))
+        :ok = send_info.(socket, info_frame(info))
         {:ok, "CONNECT " <> connect} = :gen_tcp.recv(socket, 0, 1_000)
         {:ok, "SUB _INBOX." <> _} = :gen_tcp.recv(socket, 0, 1_000)
         :ok = :gen_tcp.controlling_process(socket, owner)

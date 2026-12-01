@@ -50,6 +50,22 @@ defmodule Gnat.TlsFirstTest do
     assert Gnat.stop(gnat) == :ok
   end
 
+  test "reads INFO across TLS records" do
+    port =
+      start_tls_first_server(fn socket, test ->
+        <<"INFO ", rest::binary>> = @info
+        :ok = :ssl.send(socket, "INFO ")
+        Process.sleep(50)
+        :ok = :ssl.send(socket, rest)
+        {:ok, data} = :ssl.recv(socket, 0, 5_000)
+        send(test, {:server_received, data})
+      end)
+
+    {:ok, gnat} = Gnat.start_link(%{port: port, tls_first: true, ssl_opts: ssl_opts()})
+    assert_receive {:server_received, "CONNECT " <> _}
+    assert Gnat.stop(gnat) == :ok
+  end
+
   test "tls_first overrides an explicit tls: false" do
     port = start_tls_first_server()
 
@@ -59,5 +75,13 @@ defmodule Gnat.TlsFirstTest do
     assert_receive {:server_received, "CONNECT " <> _}
 
     assert Gnat.stop(gnat) == :ok
+  end
+
+  test "returns :closed when the server closes the connection before sending INFO" do
+    port = start_tls_first_server(fn socket, _test -> :ssl.close(socket) end)
+    Process.flag(:trap_exit, true)
+
+    assert {:error, :closed} =
+             Gnat.start_link(%{port: port, tls_first: true, ssl_opts: ssl_opts()})
   end
 end
